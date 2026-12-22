@@ -314,3 +314,57 @@ func (f *fakeAPI) set(col string, v any) {
 	defer f.mu.Unlock()
 	f.tables["MyVMs"][0][col] = v
 }
+
+// vmUpdates adds the calls that change an existing VM. With newID, a reinstall changes provisioned_id.
+func (f *fakeAPI) vmUpdates(newID bool) {
+	vm := func(id any) (row, error) {
+		if i := f.find("MyVMs", "vmid", id); i >= 0 {
+			return f.tables["MyVMs"][i], nil
+		}
+		return nil, errors.New("VM not found")
+	}
+	f.rpc["VmRebuild"] = func(a row) (any, error) {
+		v, err := vm(a["p_vmid"])
+		if err != nil {
+			return nil, err
+		}
+		if v["is_locked"] == true {
+			return nil, errors.New("VM is protected")
+		}
+		f.seq++
+		if newID {
+			v["provisioned_id"] = fmt.Sprintf("u-%d", f.seq)
+		}
+		return row{"root_password": fmt.Sprintf("pw-%d", f.seq)}, nil
+	}
+	f.rpc["MyProjectSet"] = func(a row) (any, error) {
+		for _, id := range a["p_vmids"].([]any) {
+			v, err := vm(id)
+			if err != nil {
+				return nil, err
+			}
+			v["project"] = a["p_project"]
+		}
+		return nil, nil
+	}
+	f.rpc["VmVlanNicDel"] = func(a row) (any, error) {
+		v, err := vm(a["p_vmid"])
+		if err != nil {
+			return nil, err
+		}
+		v["vlan"] = nil
+		return true, nil
+	}
+}
+
+// order returns the position of the last call of an RPC, or -1.
+func (f *fakeAPI) order(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.calls) - 1; i >= 0; i-- {
+		if f.calls[i] == name {
+			return i
+		}
+	}
+	return -1
+}

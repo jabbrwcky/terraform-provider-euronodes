@@ -25,7 +25,11 @@ var vmTimeout = 15 * time.Minute
 var (
 	_ resource.ResourceWithImportState    = &vmResource{}
 	_ resource.ResourceWithValidateConfig = &vmResource{}
+	_ resource.ResourceWithModifyPlan     = &vmResource{}
 )
+
+// rebuiltKey marks a reinstall whose new provisioned_id is not yet seen.
+const rebuiltKey = "rebuilt"
 
 type vmResource struct{ withClient }
 
@@ -285,7 +289,8 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 }
 
 // current returns the VM of the state. gone is true when it no longer exists.
-func (r *vmResource) current(ctx context.Context, state vmModel, diags *diag.Diagnostics) (v *vm, gone bool) {
+// After a reinstall, the VM can have a new provisioned_id.
+func (r *vmResource) current(ctx context.Context, state vmModel, rebuilt bool, diags *diag.Diagnostics) (v *vm, gone bool) {
 	found, err := vmByID(ctx, r.client, state.ID.ValueInt64())
 	switch {
 	case err != nil:
@@ -297,6 +302,8 @@ func (r *vmResource) current(ctx context.Context, state vmModel, diags *diag.Dia
 	case found.Name != state.Name.ValueString():
 		// Euronodes gave the id to another VM.
 		return nil, true
+	case rebuilt:
+		return found, false
 	default:
 		diags.AddError("VM was recreated outside Terraform", fmt.Sprintf(
 			"VM %d has the same name but another provisioned_id. Terraform does not touch it. "+
@@ -326,23 +333,173 @@ func (r *vmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		}
 		return
 	}
-	v, gone := r.current(ctx, state, &resp.Diagnostics)
+	flag, d := req.Private.GetKey(ctx, rebuiltKey)
+	resp.Diagnostics.Append(d...)
+	v, gone := r.current(ctx, state, flag != nil, &resp.Diagnostics)
 	switch {
 	case gone:
 		resp.State.RemoveResource(ctx)
 	case v != nil:
+		if flag != nil && v.ProvisionedID != state.ProvisionedID.ValueString() {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, rebuiltKey, nil)...)
+		}
 		state.fill(*v)
 		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	}
 }
 
-func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan vmModel
+// ModifyPlan decides whether a new template reinstalls or replaces the VM.
+func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || r.client == nil {
+		return
+	}
+	var plan, state vmModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || state.Template.IsNull() || plan.Template.Equal(state.Template) {
+		return
+	}
+	// VmRebuild takes no cloud-init input.
+	replace := !plan.UserData.IsNull() || !plan.CloudinitRecipeID.IsNull()
+	if !replace && !plan.Template.IsUnknown() {
+		tpl, err := findTemplate(ctx, r.client, plan.Template.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("template"), "Cannot use the template", err.Error())
+			return
+		}
+		replace = !canRebuild(tpl)
+	}
+	if replace {
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("template"))
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("root_password"), types.StringUnknown())...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("provisioned_id"), types.StringUnknown())...)
+	if !plan.PermitRootPassword.ValueBool() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("permit_root_password"), "Check SSH password login after the reinstall",
+			"permit_root_password is false, but the API documentation does not say whether a reinstall keeps this setting.")
+	}
+}
+
+// canRebuild reports whether VmRebuild can install the template.
+func canRebuild(t apiTemplate) bool { return t.OSType != "Apps" && t.OSType != "Stacks" }
+
+func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state vmModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	if state.ID.IsNull() {
+		resp.Diagnostics.AddError("VM is not listed yet", "The order of this VM did not finish. Try again when it shows in the panel.")
+		return
+	}
+	flag, d := req.Private.GetKey(ctx, rebuiltKey)
+	resp.Diagnostics.Append(d...)
+	current, gone := r.current(ctx, state, flag != nil, &resp.Diagnostics)
+	if gone {
+		resp.Diagnostics.AddError("VM no longer exists", "Run terraform plan again.")
+	}
+	if current == nil {
+		return
+	}
+
+	// done holds the values to keep if a later step fails.
+	done := state
+	err := r.apply(ctx, plan, state, &done, resp)
+	if err == nil {
+		password := done.RootPassword
+		done = plan
+		done.RootPassword = password
+	}
+	latest, readErr := vmByID(ctx, r.client, state.ID.ValueInt64())
+	if latest != nil {
+		done.fill(*latest)
+	}
+	done.nullUnknowns()
+	resp.Diagnostics.Append(resp.State.Set(ctx, done)...)
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot update VM", err.Error())
+	} else if latest == nil {
+		resp.Diagnostics.AddError("Cannot read VM after the update", fmt.Sprint(readErr))
+	}
+}
+
+// apply runs the changes in an order that respects the VM protection.
+func (r *vmResource) apply(ctx context.Context, plan, state vmModel, done *vmModel, resp *resource.UpdateResponse) error {
+	id := state.ID.ValueInt64()
+	protect := plan.Protected.ValueBool()
+	if !protect && state.Protected.ValueBool() {
+		if err := setProtected(ctx, r.client, id, false); err != nil {
+			return err
+		}
+	}
+	if !plan.ProjectID.IsUnknown() && !plan.ProjectID.Equal(state.ProjectID) {
+		project := plan.ProjectID.ValueString()
+		err := changeVM(ctx, r.client, "MyProjectSet", map[string]any{"p_vmids": []int64{id}, "p_project": project}, id,
+			func(v vm) bool { return v.Project == project })
+		if err != nil {
+			return err
+		}
+	}
+	if !plan.VLANTag.Equal(state.VLANTag) {
+		if !state.VLANTag.IsNull() {
+			err := changeVM(ctx, r.client, "VmVlanNicDel", map[string]any{"p_vmid": id}, id,
+				func(v vm) bool { return v.VLAN == nil })
+			if err != nil {
+				return err
+			}
+		}
+		if !plan.VLANTag.IsNull() {
+			if err := attachVLAN(ctx, r.client, id, plan.VLANTag.ValueInt64()); err != nil {
+				return err
+			}
+		}
+	}
+	rebuild := !state.Template.IsNull() && !plan.Template.Equal(state.Template)
+	if rebuild {
+		if err := r.rebuild(ctx, plan, done, resp); err != nil {
+			return err
+		}
+	}
+	if protect && !state.Protected.ValueBool() {
+		if rebuild {
+			// power_status is the only documented sign that the reinstall ended.
+			ctx, cancel := context.WithTimeout(ctx, vmTimeout)
+			defer cancel()
+			err := r.client.Poll(ctx, func(ctx context.Context) (bool, error) {
+				v, err := vmByID(ctx, r.client, id)
+				return v != nil && v.PowerStatus == "running", err
+			})
+			if err != nil {
+				return fmt.Errorf("the VM does not run after the reinstall: %w", err)
+			}
+		}
+		return setProtected(ctx, r.client, id, true)
+	}
+	return nil
+}
+
+func (r *vmResource) rebuild(ctx context.Context, plan vmModel, done *vmModel, resp *resource.UpdateResponse) error {
+	tpl, err := findTemplate(ctx, r.client, plan.Template.ValueString())
+	if err != nil {
+		return err
+	}
+	if !canRebuild(tpl) {
+		return fmt.Errorf("a reinstall cannot install %s templates, run terraform apply again with -replace", tpl.OSType)
+	}
+	var out struct {
+		Password string `json:"root_password"`
+	}
+	args := map[string]any{"p_vmid": done.ID.ValueInt64(), "p_tpl": tpl.ID, "p_attach_keys": plan.AttachKeys.ValueBool()}
+	if err := r.client.RPC(ctx, "VmRebuild", args, &out); err != nil {
+		return err
+	}
+	done.Template = plan.Template
+	done.RootPassword = types.StringValue(out.Password)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, rebuiltKey, []byte("true"))...)
+	return nil
 }
 
 func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -362,7 +519,9 @@ func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		}
 		id = found[0].VMID
 	} else {
-		v, gone := r.current(ctx, state, &resp.Diagnostics)
+		flag, d := req.Private.GetKey(ctx, rebuiltKey)
+		resp.Diagnostics.Append(d...)
+		v, gone := r.current(ctx, state, flag != nil, &resp.Diagnostics)
 		if gone || v == nil {
 			return
 		}
