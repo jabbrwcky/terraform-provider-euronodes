@@ -93,6 +93,8 @@ func (p *euronodesProvider) Resources(context.Context) []func() resource.Resourc
 	return []func() resource.Resource{
 		newProjectResource,
 		newSSHKeyResource,
+		newRecipeResource,
+		newVLANResource,
 	}
 }
 

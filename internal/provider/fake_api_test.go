@@ -182,3 +182,46 @@ func (f *fakeAPI) destroyed(table string) func(*terraform.State) error {
 		return nil
 	}
 }
+
+func (f *fakeAPI) recipes() {
+	f.rpc["VmCiRecipeCreate"] = func(a row) (any, error) {
+		f.seq++
+		f.tables["VmCiRecipeList"] = append(f.tables["VmCiRecipeList"], row{"id": f.seq, "name": a["p_name"], "userdata": a["p_userdata"]})
+		return f.seq, nil
+	}
+	f.rpc["VmCiRecipeUpdate"] = func(a row) (any, error) {
+		i := f.find("VmCiRecipeList", "id", a["p_id"])
+		if i < 0 {
+			return nil, errors.New("Recipe not found")
+		}
+		f.tables["VmCiRecipeList"][i]["name"] = a["p_name"]
+		f.tables["VmCiRecipeList"][i]["userdata"] = a["p_userdata"]
+		return nil, nil
+	}
+	f.rpc["VmCiRecipesDelete"] = func(a row) (any, error) {
+		for _, id := range a["p_ids"].([]any) {
+			f.remove("VmCiRecipeList", "id", id)
+		}
+		return nil, nil
+	}
+}
+
+func (f *fakeAPI) vlans() {
+	f.rpc["VmVlanCreate"] = func(a row) (any, error) {
+		f.seq++
+		f.tables["VmVlans"] = append(f.tables["VmVlans"], row{"tag": f.seq, "note": a["p_note"]})
+		return f.seq, nil
+	}
+	f.rpc["VmVlanNoteSet"] = func(a row) (any, error) {
+		i := f.find("VmVlans", "tag", a["p_tag"])
+		if i < 0 {
+			return nil, errors.New("VLAN does not belong to you")
+		}
+		f.tables["VmVlans"][i]["note"] = a["p_note"]
+		return true, nil
+	}
+	f.rpc["VmVlanDel"] = func(a row) (any, error) {
+		f.remove("VmVlans", "tag", a["p_tag"])
+		return true, nil
+	}
+}
