@@ -94,5 +94,9 @@ func (p *euronodesProvider) Resources(context.Context) []func() resource.Resourc
 }
 
 func (p *euronodesProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return nil
+	return []func() datasource.DataSource{
+		newVMPlansDataSource,
+		newOSTemplatesDataSource,
+		newProjectsDataSource,
+	}
 }
