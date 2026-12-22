@@ -18,6 +18,7 @@ import (
 func TestMain(m *testing.M) {
 	pollInterval = time.Millisecond
 	listTimeout = 200 * time.Millisecond
+	rebuildStartTimeout = 50 * time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -38,6 +39,12 @@ type fakeAPI struct {
 	hideNewVMs bool
 	busy       int // VmCreate calls that answer "in progress"
 	createArgs row
+
+	failNewReads int           // MyVMs reads that answer 502 after VmCreate
+	failReads    int           // remaining ones
+	bare         bool          // list new VMs without provisioned_id and project
+	deleteDelay  time.Duration // how long a deleted VM stays listed
+	power        []string      // power_status of the first VM, one per read
 }
 
 func newFake(t *testing.T) *fakeAPI {
@@ -85,6 +92,16 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.delay--; f.delay < 0 {
 			f.tables["MyVMs"] = append(f.tables["MyVMs"], f.pending...)
 			f.pending = nil
+		}
+	}
+	if r.URL.Path == "/MyVMs" {
+		if f.failReads > 0 {
+			f.failReads--
+			fail(502, "bad gateway")
+			return
+		}
+		if len(f.power) > 0 && len(f.tables["MyVMs"]) > 0 {
+			f.tables["MyVMs"][0]["power_status"], f.power = f.power[0], f.power[1:]
 		}
 	}
 	out := []row{}
@@ -240,6 +257,11 @@ func (f *fakeAPI) vlans() {
 }
 
 func (f *fakeAPI) vms() {
+	f.tables["GetVMPrices"] = []row{
+		{"model": "K2R4", "location": "CZ"},
+		{"model": "K4R8", "location": "CZ"},
+		{"model": "K4R8", "location": "DE"},
+	}
 	f.tables["NewOrderGetSystems"] = []row{
 		{"vmid": 103, "tpl_name": "Debian 13", "os_type": "debian"},
 		{"vmid": 101, "tpl_name": "Ubuntu 24.04", "os_type": "ubuntu"},
@@ -253,8 +275,8 @@ func (f *fakeAPI) vms() {
 		return nil, errors.New("One or more VMs not found")
 	}
 	f.rpc["VmCreate"] = func(a row) (any, error) {
-		if f.busy > 0 {
-			f.busy--
+		if f.busy > 0 || len(f.pending) > 0 && !f.hideNewVMs {
+			f.busy = max(f.busy-1, 0)
 			return nil, errors.New("VM creation already in progress")
 		}
 		f.createArgs = a
@@ -269,6 +291,12 @@ func (f *fakeAPI) vms() {
 			"mac": "aa:bb", "is_locked": false, "vlan": nil, "power_status": "running",
 		})
 		f.delay = 2
+		f.failReads = f.failNewReads
+		if f.bare {
+			v := f.pending[len(f.pending)-1]
+			delete(v, "provisioned_id")
+			delete(v, "project")
+		}
 		return row{"root_password": fmt.Sprintf("pw-%d", f.seq)}, nil
 	}
 	f.rpc["VmDelete"] = func(a row) (any, error) {
@@ -279,6 +307,14 @@ func (f *fakeAPI) vms() {
 			}
 			if v["is_locked"] == true {
 				return nil, fmt.Errorf("VM %v is protected", id)
+			}
+			if f.deleteDelay > 0 {
+				time.AfterFunc(f.deleteDelay, func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					f.remove("MyVMs", "vmid", id)
+				})
+				continue
 			}
 			f.remove("MyVMs", "vmid", id)
 		}

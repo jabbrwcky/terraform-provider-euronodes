@@ -54,7 +54,9 @@ The [docs](docs/index.md) folder describes each resource and data source.
 - A new `template` reinstalls the VM, and the disk data is lost. With cloud-init input, or with an `Apps` or `Stacks` template, it replaces the VM.
 - The state holds the root password. Protect your state file.
 - VM names must be different from each other, so `create_before_destroy` does not work for VMs.
-- If a new VM does not show in time, run `terraform untaint` when it shows in the panel.
+- If a new VM does not show in time, or its VLAN or protection fails, `apply` ends with a warning. The next `plan` or `apply` completes the work.
+- A reinstall removes snapshots and extra disk space.
+- A recipe that you delete and create again gets a new id, which replaces the VMs that use it. To keep them, use `ignore_changes`.
 
 ## Development
 

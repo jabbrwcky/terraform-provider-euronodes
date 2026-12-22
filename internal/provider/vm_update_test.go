@@ -171,3 +171,28 @@ func TestVMRebuildPasswordLoginWarning(t *testing.T) {
 		t.Fatalf("diagnostics %v, replace %v", resp.Diagnostics, resp.RequiresReplace)
 	}
 }
+
+func TestVMProtectWaitsForReinstall(t *testing.T) {
+	f := updateFake(t, false)
+	rebuild, protect := f.rpc["VmRebuild"], f.rpc["VmProtectionsSet"]
+	unread := -1
+	f.rpc["VmRebuild"] = func(a row) (any, error) {
+		// The VM still reports running for a while before it goes down.
+		f.power = []string{"running", "running", "stopped", "stopped", "running"}
+		return rebuild(a)
+	}
+	f.rpc["VmProtectionsSet"] = func(a row) (any, error) {
+		if unread < 0 {
+			unread = len(f.power)
+		}
+		return protect(a)
+	}
+	vmTest(t, f,
+		resource.TestStep{Config: vmConfig(f, debian)},
+		resource.TestStep{Config: vmConfig(f, ubuntu+"  protected = true\n")},
+		resource.TestStep{Config: vmConfig(f, ubuntu+"  protected = false\n")},
+	)
+	if unread != 0 {
+		t.Errorf("protected while %d states of the reinstall were still to come", unread)
+	}
+}

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 const vmAddr = "euronodes_vm.t"
@@ -85,28 +87,148 @@ func TestVMInProgress(t *testing.T) {
 	f.assertCount(t, "VmCreate", 2)
 }
 
-func TestVMNeverAppears(t *testing.T) {
-	f := vmFake(t)
-	f.hideNewVMs = true
+func shortVMTimeout(t *testing.T) {
 	old := vmTimeout
 	vmTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { vmTimeout = old })
+}
+
+// A VM that is slow to show must be kept, never deleted and ordered again.
+func TestVMNeverAppears(t *testing.T) {
+	f := vmFake(t)
+	f.hideNewVMs = true
+	shortVMTimeout(t)
 	vmTest(t, f,
-		resource.TestStep{Config: vmConfig(f, debian), ExpectError: regexp.MustCompile(`untaint`)},
-		resource.TestStep{RefreshState: true, ExpectNonEmptyPlan: true,
-			Check: resource.TestCheckResourceAttr(vmAddr, "root_password", "pw-101")},
-		resource.TestStep{Config: vmConfig(f, debian), ExpectError: regexp.MustCompile(`not listed`)},
+		resource.TestStep{Config: vmConfig(f, debian), Check: resource.TestCheckResourceAttr(vmAddr, "root_password", "pw-101")},
+		resource.TestStep{Config: vmConfig(f, debian)},
 		resource.TestStep{
-			PreConfig: func() {
-				f.assertCount(t, "VmCreate", 1)
-				f.mu.Lock()
-				defer f.mu.Unlock()
-				f.hideNewVMs, f.delay = false, 0
-				vmTimeout = old
-			},
-			Config: vmConfig(f, debian),
+			PreConfig: func() { f.mu.Lock(); defer f.mu.Unlock(); f.hideNewVMs, f.delay = false, 0 },
+			Config:    vmConfig(f, debian),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(vmAddr, "id", "101"),
+				func(*terraform.State) error {
+					if c, d := f.count("VmCreate"), f.count("VmDelete"); c != 1 || d != 0 {
+						return fmt.Errorf("%d orders, %d deletes", c, d)
+					}
+					return nil
+				},
+			),
 		},
 	)
+}
+
+func TestVMListingError(t *testing.T) {
+	f := vmFake(t)
+	f.failNewReads = 2
+	vmTest(t, f, resource.TestStep{Config: vmConfig(f, debian), Check: resource.TestCheckResourceAttr(vmAddr, "id", "101")})
+	f.assertCount(t, "VmCreate", 1)
+}
+
+func TestVMVLANRefused(t *testing.T) {
+	f := vmFake(t)
+	attach := f.rpc["VmVlanVmsAdd"]
+	refused := false
+	f.rpc["VmVlanVmsAdd"] = func(a row) (any, error) {
+		if !refused {
+			refused = true
+			return nil, errors.New("VM is busy")
+		}
+		return attach(a)
+	}
+	config := vmConfig(f, debian+"  vlan_tag = 1007\n")
+	vmTest(t, f,
+		resource.TestStep{Config: config, ExpectNonEmptyPlan: true},
+		resource.TestStep{Config: config, ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
+			Check: resource.TestCheckResourceAttr(vmAddr, "vlan_tag", "1007")},
+	)
+	f.assertCount(t, "VmCreate", 1)
+	f.assertCount(t, "VmDelete", 1)
+}
+
+// An order of the same name is still in flight, for example after a gateway timeout.
+func TestVMSameNameInFlight(t *testing.T) {
+	f := vmFake(t)
+	f.pending = []row{{"vmid": 90, "provisioned_id": "u-90", "name": "web-1"}}
+	f.delay = 3
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps:                    []resource.TestStep{{Config: vmConfig(f, debian), ExpectError: regexp.MustCompile(`already exists`)}},
+	})
+	if f.seq != 100 {
+		t.Error("a second VM was ordered")
+	}
+}
+
+func TestVMSameNameNotListed(t *testing.T) {
+	f := vmFake(t)
+	f.hideNewVMs = true
+	shortVMTimeout(t)
+	vmTest(t, f,
+		resource.TestStep{
+			Config:      f.providerConfig() + vmBlock("a", "web-1", debian) + vmBlock("b", "web-1", debian),
+			ExpectError: regexp.MustCompile(`already ordered`),
+		},
+		resource.TestStep{
+			PreConfig: func() { f.mu.Lock(); defer f.mu.Unlock(); f.hideNewVMs, f.delay = false, 0 },
+			Config:    f.providerConfig() + vmBlock("a", "web-1", debian),
+		},
+	)
+	f.assertCount(t, "VmCreate", 1)
+}
+
+// Input errors must show at plan time, before a replacement deletes the old VM.
+func TestVMBadReplacement(t *testing.T) {
+	f := vmFake(t)
+	data := debian + "  user_data = \"x\"\n"
+	replace := func(name, plan, template string) string {
+		return f.providerConfig() + fmt.Sprintf("resource \"euronodes_vm\" \"t\" {\n name = %q\n plan = %q\n location = \"CZ\"\n template = %q\n user_data = \"x\"\n}\n", name, plan, template)
+	}
+	bad := func(config, want string) resource.TestStep {
+		return resource.TestStep{Config: config, ExpectError: regexp.MustCompile(want)}
+	}
+	vmTest(t, f,
+		resource.TestStep{Config: vmConfig(f, data)},
+		bad(replace("web-1", "K9R9", "Debian 13"), `not offered`),
+		bad(replace("web-1", "K2R4", "Debain 13"), `no template named`),
+		resource.TestStep{
+			PreConfig: func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.tables["MyVMs"] = append(f.tables["MyVMs"], row{"vmid": 7, "name": "taken"})
+			},
+			Config: replace("taken", "K2R4", "Debian 13"), ExpectError: regexp.MustCompile(`already exists`),
+		},
+		resource.TestStep{
+			PreConfig: func() {
+				f.assertCount(t, "VmDelete", 0)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.remove("MyVMs", "vmid", 7)
+			},
+			Config: vmConfig(f, data),
+		},
+	)
+}
+
+func TestVMSlowDelete(t *testing.T) {
+	f := vmFake(t)
+	f.deleteDelay = 600 * time.Millisecond
+	vmTest(t, f, resource.TestStep{Config: vmConfig(f, debian)})
+}
+
+// The API can list a new VM before all its values are there.
+func TestVMListedIncomplete(t *testing.T) {
+	f := vmFake(t)
+	f.bare = true
+	config := vmConfig(f, debian+"  project_id = \"p-1\"\n")
+	vmTest(t, f,
+		resource.TestStep{Config: config, ExpectNonEmptyPlan: true},
+		resource.TestStep{
+			PreConfig: func() { f.set("provisioned_id", "u-101"); f.set("project", "p-1") },
+			Config:    config, PlanOnly: true,
+		},
+	)
+	f.assertCount(t, "VmCreate", 1)
 }
 
 func TestVMDeletedOutside(t *testing.T) {

@@ -3,12 +3,12 @@
 page_title: "euronodes_vm Resource - euronodes"
 subcategory: ""
 description: |-
-  A virtual machine. Replacing it deletes its disk and snapshots. A new template reinstalls or replaces it, and the disk data is lost too. The state holds the root password. Removing vlan_tag detaches the VM from its VLAN.
+  A virtual machine. Replacing it deletes its disk and snapshots. A new template reinstalls or replaces it, and the disk data is lost too. A reinstall also removes snapshots and extra disk space. The state holds the root password. Removing vlan_tag detaches the VM from its VLAN.
 ---
 
 # euronodes_vm (Resource)
 
-A virtual machine. Replacing it deletes its disk and snapshots. A new `template` reinstalls or replaces it, and the disk data is lost too. The state holds the root password. Removing `vlan_tag` detaches the VM from its VLAN.
+A virtual machine. Replacing it deletes its disk and snapshots. A new `template` reinstalls or replaces it, and the disk data is lost too. A reinstall also removes snapshots and extra disk space. The state holds the root password. Removing `vlan_tag` detaches the VM from its VLAN.
 
 ## Example Usage
 
@@ -43,7 +43,7 @@ resource "euronodes_vm" "web" {
 ### Optional
 
 - `attach_keys` (Boolean) Install the SSH keys of the project. Add `depends_on` for the keys. A change replaces the VM.
-- `cloudinit_recipe_id` (Number) Saved recipe to run on first boot. A change replaces the VM.
+- `cloudinit_recipe_id` (Number) Saved recipe to run on first boot. A change replaces the VM, also when a deleted recipe gets a new id. To keep the VM, add this attribute to `ignore_changes`.
 - `dedicated_ipv4` (Boolean) Give the VM a public IPv4 address. A change replaces the VM.
 - `permit_root_password` (Boolean) Allow root to log in over SSH with the password. A change replaces the VM.
 - `project_id` (String) Project of the VM. Defaults to the default project.

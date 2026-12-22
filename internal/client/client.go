@@ -22,6 +22,8 @@ type Client struct {
 	PollInterval time.Duration
 	// CreateMu serializes VM orders: the account allows one at a time.
 	CreateMu sync.Mutex
+	// Unlisted holds names of orders that may exist but are not listed. CreateMu guards it.
+	Unlisted map[string]bool
 
 	endpoint  string
 	apiKey    string
@@ -36,6 +38,7 @@ func New(endpoint, apiKey, userAgent string) *Client {
 	}
 	return &Client{
 		PollInterval: 5 * time.Second,
+		Unlisted:     map[string]bool{},
 		endpoint:     strings.TrimRight(endpoint, "/"),
 		apiKey:       apiKey,
 		userAgent:    userAgent,

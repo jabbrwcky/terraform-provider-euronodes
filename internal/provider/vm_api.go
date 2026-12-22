@@ -52,12 +52,19 @@ func findTemplate(ctx context.Context, c *client.Client, name string) (apiTempla
 	return apiTemplate{}, fmt.Errorf("%d templates are named %q", len(found), name)
 }
 
-// orderVM calls VmCreate. It retries only while the API reports another order in progress.
-func orderVM(ctx context.Context, c *client.Client, args map[string]any) (string, error) {
+// errMaybeOrdered marks a failed VmCreate that may have bought the VM anyway.
+var errMaybeOrdered = errors.New("the VM may or may not be ordered. Look in the Euronodes panel, and import the VM if it exists")
+
+// orderVM calls VmCreate. It retries only while the API reports another order in progress,
+// and runs check before each attempt, because that other order can be the same VM.
+func orderVM(ctx context.Context, c *client.Client, args map[string]any, check func(context.Context) error) (string, error) {
 	var out struct {
 		Password string `json:"root_password"`
 	}
 	err := c.Poll(ctx, func(ctx context.Context) (bool, error) {
+		if err := check(ctx); err != nil {
+			return false, err
+		}
 		err := c.RPC(ctx, "VmCreate", args, &out)
 		var apiErr *client.APIError
 		switch {
@@ -68,7 +75,7 @@ func orderVM(ctx context.Context, c *client.Client, args map[string]any) (string
 		case errors.As(err, &apiErr) && apiErr.Status < 500:
 			return false, err
 		}
-		return false, fmt.Errorf("the VM may or may not be ordered. Look in the Euronodes panel, and import the VM if it exists: %w", err)
+		return false, fmt.Errorf("%w: %w", errMaybeOrdered, err)
 	})
 	return out.Password, err
 }

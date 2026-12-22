@@ -43,7 +43,8 @@ Not in version 1: firewall templates and rules, S3, users, snapshots, backups, p
 3. If a VM with the same name exists, refuse the create.
 4. Record the existing IDs, create, then poll `MyVMs` by name for a new ID.
 5. Save the password before you poll. Read and delete must handle a VM that has no ID yet.
-6. Retry the answer `VM creation already in progress`. Do not retry a create that timed out, because Euronodes bills each VM.
+6. Retry the answer `VM creation already in progress`. Do not retry a create that timed out, because Euronodes bills each VM. Before each attempt, look for the name again.
+7. After Euronodes accepts the order, report later failures as warnings. An error marks the VM for replacement, and Terraform then buys a second one.
 
 ### Identity
 

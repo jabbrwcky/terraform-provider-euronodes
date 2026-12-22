@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"time"
 	"unicode/utf8"
 
@@ -17,6 +19,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/jabbrwcky/terraform-provider-euronodes/internal/client"
 )
 
 // vmTimeout bounds the order of one VM. It is a variable so that tests can shorten it.
@@ -64,7 +68,7 @@ func stringOrNull(s string) types.String {
 // fill copies what the API reports into the model.
 func (m *vmModel) fill(v vm) {
 	m.ID = types.Int64Value(v.VMID)
-	m.ProvisionedID = types.StringValue(v.ProvisionedID)
+	m.ProvisionedID = stringOrNull(v.ProvisionedID)
 	m.Name = types.StringValue(v.Name)
 	m.Plan = types.StringValue(v.Model)
 	m.Location = types.StringValue(v.Region)
@@ -121,6 +125,7 @@ func (r *vmResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *r
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A virtual machine. Replacing it deletes its disk and snapshots. " +
 			"A new `template` reinstalls or replaces it, and the disk data is lost too. " +
+			"A reinstall also removes snapshots and extra disk space. " +
 			"The state holds the root password. Removing `vlan_tag` detaches the VM from its VLAN.",
 		Attributes: map[string]schema.Attribute{
 			"id":             idAttribute("VM id (`vmid`)."),
@@ -137,7 +142,8 @@ func (r *vmResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *r
 			"attach_keys":          createOnlyBool("Install the SSH keys of the project. Add `depends_on` for the keys. A change replaces the VM.", false),
 			"permit_root_password": createOnlyBool("Allow root to log in over SSH with the password. A change replaces the VM.", true),
 			"cloudinit_recipe_id": schema.Int64Attribute{Optional: true,
-				MarkdownDescription: "Saved recipe to run on first boot. A change replaces the VM.",
+				MarkdownDescription: "Saved recipe to run on first boot. A change replaces the VM, also when a deleted recipe " +
+					"gets a new id. To keep the VM, add this attribute to `ignore_changes`.",
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
 					func(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
 						resp.RequiresReplace = unlessImported(ctx, req.State, &resp.Diagnostics)
@@ -200,25 +206,28 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 	if !ok {
 		return
 	}
-	wantVLAN, wantProtected := plan.VLANTag, plan.Protected.ValueBool()
+	// The VM is bought now. An error would mark it as tainted, and the next apply would delete it
+	// and buy another. So later failures are warnings, and the next plan completes the work.
+	wantVLAN, wantProtected, wantProject := plan.VLANTag, plan.Protected.ValueBool(), plan.ProjectID
 	plan.fill(v)
+	plan.VLANTag = wantVLAN
+	if wantProtected {
+		plan.Protected = types.BoolValue(true)
+	}
+	if plan.ProjectID.IsNull() && !wantProject.IsUnknown() {
+		plan.ProjectID = wantProject
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 
 	if !wantVLAN.IsNull() {
 		if err := attachVLAN(ctx, r.client, v.VMID, wantVLAN.ValueInt64()); err != nil {
-			resp.Diagnostics.AddError("Cannot attach the VM to the VLAN", err.Error())
-			return
+			resp.Diagnostics.AddWarning("The VM is not on the VLAN yet", "Run terraform apply again. Cause: "+err.Error())
 		}
-		plan.VLANTag = wantVLAN
-		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 	}
 	if wantProtected {
 		if err := setProtected(ctx, r.client, v.VMID, true); err != nil {
-			resp.Diagnostics.AddError("Cannot protect the VM", err.Error())
-			return
+			resp.Diagnostics.AddWarning("The VM is not protected yet", "Run terraform apply again. Cause: "+err.Error())
 		}
-		plan.Protected = types.BoolValue(true)
-		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 	}
 }
 
@@ -231,15 +240,17 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 	defer cancel()
 
 	name := plan.Name.ValueString()
-	existing, err := findVM(ctx, r.client, "name", name)
-	if err != nil {
-		resp.Diagnostics.AddError("Cannot read VMs", err.Error())
+	if r.client.Unlisted[name] {
+		resp.Diagnostics.AddError("VM already ordered", fmt.Sprintf(
+			"A VM named %s was already ordered and is not listed yet. Each VM needs its own name.", name))
 		return vm{}, false
 	}
-	if len(existing) > 0 {
-		resp.Diagnostics.AddError("VM already exists", fmt.Sprintf(
-			"A VM named %s already exists. To manage it, import it with id %d.", name, existing[0].VMID))
-		return vm{}, false
+	nameFree := func(ctx context.Context) error {
+		existing, err := findVM(ctx, r.client, "name", name)
+		if err == nil && len(existing) > 0 {
+			err = fmt.Errorf("a VM named %s already exists. To manage it, import it with id %d", name, existing[0].VMID)
+		}
+		return err
 	}
 	tpl, err := findTemplate(ctx, r.client, plan.Template.ValueString())
 	if err != nil {
@@ -261,7 +272,10 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 		"p_permit_root_password": plan.PermitRootPassword.ValueBool(),
 		"p_cloudinit_id":         plan.CloudinitRecipeID.ValueInt64Pointer(),
 		"p_cloudinit":            plan.UserData.ValueStringPointer(),
-	})
+	}, nameFree)
+	if errors.Is(err, errMaybeOrdered) {
+		r.client.Unlisted[name] = true
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Cannot create VM", err.Error())
 		return vm{}, false
@@ -275,14 +289,15 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 	plan.RootPassword = saved.RootPassword
 
 	var found []vm
-	err = r.client.Poll(ctx, func(ctx context.Context) (bool, error) {
+	err = waitWithin(ctx, r.client, vmTimeout, func(ctx context.Context) (bool, error) {
 		found, err = findVM(ctx, r.client, "name", name)
-		return len(found) > 0, err
+		return len(found) == 1, err
 	})
 	if err != nil {
-		resp.Diagnostics.AddError("The VM was ordered but is not listed yet", fmt.Sprintf(
-			"Euronodes bills the VM %s. Its root password is in the state. When the VM shows in the panel, "+
-				"run terraform untaint for this resource, so that Terraform keeps it. Cause: %s", name, err))
+		r.client.Unlisted[name] = true
+		resp.Diagnostics.AddWarning("The VM was ordered but is not listed yet", fmt.Sprintf(
+			"Euronodes bills the VM %s. Its root password is in the state. A later terraform plan finds the VM "+
+				"when it shows in the panel. Until then, its id and addresses are empty. Cause: %s", name, err))
 		return vm{}, false
 	}
 	return found[0], true
@@ -350,13 +365,33 @@ func (r *vmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 
 // ModifyPlan decides whether a new template reinstalls or replaces the VM.
 func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || r.client == nil {
+	if req.Plan.Raw.IsNull() || r.client == nil {
 		return
 	}
 	var plan, state vmModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	// Terraform plans a replacement a second time without prior state, so this also
+	// finds bad input before the old VM is deleted.
+	if req.State.Raw.IsNull() {
+		if !resp.Diagnostics.HasError() {
+			r.validateOrder(ctx, plan, &resp.Diagnostics)
+		}
+		return
+	}
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() || state.Template.IsNull() || plan.Template.Equal(state.Template) {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.Name.IsUnknown() && !plan.Name.Equal(state.Name) {
+		taken, err := findVM(ctx, r.client, "name", plan.Name.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Cannot read VMs", err.Error())
+		} else if len(taken) > 0 {
+			resp.Diagnostics.AddAttributeError(path.Root("name"), "VM already exists",
+				fmt.Sprintf("A VM named %s already exists.", plan.Name.ValueString()))
+		}
+	}
+	if state.Template.IsNull() || plan.Template.Equal(state.Template) {
 		return
 	}
 	// VmRebuild takes no cloud-init input.
@@ -378,6 +413,29 @@ func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	if !plan.PermitRootPassword.ValueBool() {
 		resp.Diagnostics.AddAttributeWarning(path.Root("permit_root_password"), "Check SSH password login after the reinstall",
 			"permit_root_password is false, but the API documentation does not say whether a reinstall keeps this setting.")
+	}
+}
+
+// validateOrder checks the values that would make VmCreate fail.
+func (r *vmResource) validateOrder(ctx context.Context, plan vmModel, diags *diag.Diagnostics) {
+	if !plan.Plan.IsUnknown() && !plan.Location.IsUnknown() {
+		var offers []apiPlan
+		err := r.client.Get(ctx, "GetVMPrices", url.Values{
+			"model":    {client.Eq(plan.Plan.ValueString())},
+			"location": {client.Eq(plan.Location.ValueString())},
+		}, &offers)
+		if err != nil {
+			diags.AddError("Cannot read VM plans", err.Error())
+		} else if len(offers) == 0 {
+			diags.AddAttributeError(path.Root("plan"), "Plan not offered", fmt.Sprintf(
+				"Plan %s is not offered in location %s, see the euronodes_vm_plans data source.",
+				plan.Plan.ValueString(), plan.Location.ValueString()))
+		}
+	}
+	if !plan.Template.IsUnknown() {
+		if _, err := findTemplate(ctx, r.client, plan.Template.ValueString()); err != nil {
+			diags.AddAttributeError(path.Root("template"), "Cannot use the template", err.Error())
+		}
 	}
 }
 
@@ -462,21 +520,30 @@ func (r *vmResource) apply(ctx context.Context, plan, state vmModel, done *vmMod
 		if err := r.rebuild(ctx, plan, done, resp); err != nil {
 			return err
 		}
+		if err := r.awaitRebuild(ctx, id, &resp.Diagnostics); err != nil {
+			return err
+		}
 	}
 	if protect && !state.Protected.ValueBool() {
-		if rebuild {
-			// power_status is the only documented sign that the reinstall ended.
-			ctx, cancel := context.WithTimeout(ctx, vmTimeout)
-			defer cancel()
-			err := r.client.Poll(ctx, func(ctx context.Context) (bool, error) {
-				v, err := vmByID(ctx, r.client, id)
-				return v != nil && v.PowerStatus == "running", err
-			})
-			if err != nil {
-				return fmt.Errorf("the VM does not run after the reinstall: %w", err)
-			}
-		}
 		return setProtected(ctx, r.client, id, true)
+	}
+	return nil
+}
+
+// awaitRebuild waits until the VM went down and runs again. The API has no better signal.
+func (r *vmResource) awaitRebuild(ctx context.Context, id int64, diags *diag.Diagnostics) error {
+	status := func(running bool) func(context.Context) (bool, error) {
+		return func(ctx context.Context) (bool, error) {
+			v, err := vmByID(ctx, r.client, id)
+			return v != nil && (v.PowerStatus == "running") == running, err
+		}
+	}
+	if err := waitWithin(ctx, r.client, rebuildStartTimeout, status(false)); err != nil {
+		diags.AddWarning("Cannot confirm the reinstall", "The VM never stopped, so the reinstall may still be running.")
+		return nil
+	}
+	if err := waitWithin(ctx, r.client, vmTimeout, status(true)); err != nil {
+		return fmt.Errorf("the VM does not run after the reinstall: %w", err)
 	}
 	return nil
 }
@@ -531,7 +598,7 @@ func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		resp.Diagnostics.AddError("Cannot delete VM", err.Error())
 		return
 	}
-	err := waitFor(ctx, r.client, func(ctx context.Context) (bool, error) {
+	err := waitWithin(ctx, r.client, deleteTimeout, func(ctx context.Context) (bool, error) {
 		v, err := vmByID(ctx, r.client, id)
 		return v == nil, err
 	})
