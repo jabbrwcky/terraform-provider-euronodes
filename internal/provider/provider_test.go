@@ -4,31 +4,53 @@
 package provider
 
 import (
+	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
-	"github.com/hashicorp/terraform-plugin-testing/echoprovider"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// testAccProtoV6ProviderFactories is used to instantiate a provider during acceptance testing.
-// The factory function is called for each Terraform CLI command to create a provider
-// server that the CLI can connect to and interact with.
 var testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
-	"scaffolding": providerserver.NewProtocol6WithError(New("test")()),
+	"euronodes": providerserver.NewProtocol6WithError(New("test")()),
 }
 
-// testAccProtoV6ProviderFactoriesWithEcho includes the echo provider alongside the scaffolding provider.
-// It allows for testing assertions on data returned by an ephemeral resource during Open.
-// The echoprovider is used to arrange tests by echoing ephemeral data into the Terraform state.
-// This lets the data be referenced in test assertions with state checks.
-var testAccProtoV6ProviderFactoriesWithEcho = map[string]func() (tfprotov6.ProviderServer, error){
-	"scaffolding": providerserver.NewProtocol6WithError(New("test")()),
-	"echo":        echoprovider.NewProviderServer(),
+// configure runs Configure with an empty provider block.
+func configure(t *testing.T) *provider.ConfigureResponse {
+	t.Helper()
+	ctx := context.Background()
+	p := New("test")()
+	var s provider.SchemaResponse
+	p.Schema(ctx, provider.SchemaRequest{}, &s)
+	raw := tftypes.NewValue(s.Schema.Type().TerraformType(ctx), map[string]tftypes.Value{
+		"api_key":  tftypes.NewValue(tftypes.String, nil),
+		"endpoint": tftypes.NewValue(tftypes.String, nil),
+	})
+	resp := &provider.ConfigureResponse{}
+	p.Configure(ctx, provider.ConfigureRequest{Config: tfsdk.Config{Schema: s.Schema, Raw: raw}}, resp)
+	return resp
 }
 
-func testAccPreCheck(t *testing.T) {
-	// You can add code here to run prior to any test case execution, for example assertions
-	// about the appropriate environment variables being set are common to see in a pre-check
-	// function.
+func TestProvider_missingAPIKey(t *testing.T) {
+	t.Setenv("EURONODES_API_KEY", "")
+	d := configure(t).Diagnostics
+	if !d.HasError() || !d.Contains(d.Errors()[0]) {
+		t.Fatal("expected an error")
+	}
+	withPath, ok := d.Errors()[0].(interface{ Path() path.Path })
+	if !ok || !withPath.Path().Equal(path.Root("api_key")) {
+		t.Fatalf("error not on api_key: %v", d)
+	}
+}
+
+func TestProvider_envAPIKey(t *testing.T) {
+	t.Setenv("EURONODES_API_KEY", "k")
+	resp := configure(t)
+	if resp.Diagnostics.HasError() || resp.ResourceData == nil {
+		t.Fatalf("diagnostics: %v", resp.Diagnostics)
+	}
 }
