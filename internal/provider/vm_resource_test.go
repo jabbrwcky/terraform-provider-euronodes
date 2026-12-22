@@ -169,11 +169,16 @@ func TestVMSameNameNotListed(t *testing.T) {
 			ExpectError: regexp.MustCompile(`already ordered`),
 		},
 		resource.TestStep{
-			PreConfig: func() { f.mu.Lock(); defer f.mu.Unlock(); f.hideNewVMs, f.delay = false, 0 },
-			Config:    f.providerConfig() + vmBlock("a", "web-1", debian),
+			// Either block can win, so count the orders before the second step.
+			PreConfig: func() {
+				f.assertCount(t, "VmCreate", 1)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.hideNewVMs, f.delay = false, 0
+			},
+			Config: f.providerConfig() + vmBlock("a", "web-1", debian),
 		},
 	)
-	f.assertCount(t, "VmCreate", 1)
 }
 
 // Input errors must show at plan time, before a replacement deletes the old VM.
