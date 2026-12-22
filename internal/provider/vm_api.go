@@ -28,9 +28,9 @@ type vm struct {
 	} `json:"vlan"`
 }
 
-func findVM(ctx context.Context, c *client.Client, column string, value any) ([]vm, error) {
+func findVM(ctx context.Context, c *client.Client, name string) ([]vm, error) {
 	var vms []vm
-	err := c.Get(ctx, "MyVMs", url.Values{column: {client.Eq(value)}}, &vms)
+	err := c.Get(ctx, "MyVMs", url.Values{"name": {client.Eq(name)}}, &vms)
 	return vms, err
 }
 

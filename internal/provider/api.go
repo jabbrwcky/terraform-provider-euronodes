@@ -36,7 +36,7 @@ func waitWithin(ctx context.Context, c *client.Client, timeout time.Duration, do
 		ok, err := done(ctx)
 		if err != nil {
 			last = err
-			return false, nil
+			return false, nil //nolint:nilerr // the read is tried again, and the last error is reported
 		}
 		return ok, nil
 	})

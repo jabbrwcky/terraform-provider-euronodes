@@ -56,6 +56,8 @@ The [docs](docs/index.md) folder describes each resource and data source.
 - VM names must be different from each other, so `create_before_destroy` does not work for VMs.
 - If a new VM does not show in time, or its VLAN or protection fails, `apply` ends with a warning. The next `plan` or `apply` completes the work.
 - A reinstall removes snapshots and extra disk space.
+- A replacement deletes the old VM first. If Euronodes then refuses the order, for example for low balance or capacity, you have no VM.
+- If Euronodes never builds an ordered VM, remove it with `terraform state rm`.
 - A recipe that you delete and create again gets a new id, which replaces the VMs that use it. To keep them, use `ignore_changes`.
 
 ## Development

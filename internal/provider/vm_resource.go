@@ -208,14 +208,16 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 	}
 	// The VM is bought now. An error would mark it as tainted, and the next apply would delete it
 	// and buy another. So later failures are warnings, and the next plan completes the work.
-	wantVLAN, wantProtected, wantProject := plan.VLANTag, plan.Protected.ValueBool(), plan.ProjectID
+	// Planned values stay as they are, even when the first listing differs. The next refresh shows that.
+	planned := plan
+	wantVLAN, wantProtected := plan.VLANTag, plan.Protected.ValueBool()
 	plan.fill(v)
-	plan.VLANTag = wantVLAN
+	plan.Name, plan.Plan, plan.Location, plan.VLANTag = planned.Name, planned.Plan, planned.Location, wantVLAN
+	if !planned.ProjectID.IsUnknown() {
+		plan.ProjectID = planned.ProjectID
+	}
 	if wantProtected {
 		plan.Protected = types.BoolValue(true)
-	}
-	if plan.ProjectID.IsNull() && !wantProject.IsUnknown() {
-		plan.ProjectID = wantProject
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 
@@ -246,7 +248,7 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 		return vm{}, false
 	}
 	nameFree := func(ctx context.Context) error {
-		existing, err := findVM(ctx, r.client, "name", name)
+		existing, err := findVM(ctx, r.client, name)
 		if err == nil && len(existing) > 0 {
 			err = fmt.Errorf("a VM named %s already exists. To manage it, import it with id %d", name, existing[0].VMID)
 		}
@@ -290,14 +292,15 @@ func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.Cr
 
 	var found []vm
 	err = waitWithin(ctx, r.client, vmTimeout, func(ctx context.Context) (bool, error) {
-		found, err = findVM(ctx, r.client, "name", name)
+		found, err = findVM(ctx, r.client, name)
 		return len(found) == 1, err
 	})
 	if err != nil {
 		r.client.Unlisted[name] = true
 		resp.Diagnostics.AddWarning("The VM was ordered but is not listed yet", fmt.Sprintf(
 			"Euronodes bills the VM %s. Its root password is in the state. A later terraform plan finds the VM "+
-				"when it shows in the panel. Until then, its id and addresses are empty. Cause: %s", name, err))
+				"when it shows in the panel. Until then, its id and addresses are empty. If Euronodes never builds "+
+				"the VM, remove it with terraform state rm. Cause: %s", name, err))
 		return vm{}, false
 	}
 	return found[0], true
@@ -335,7 +338,7 @@ func (r *vmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 	}
 	// The order did not finish: look for the VM by name.
 	if state.ID.IsNull() && !state.Name.IsNull() {
-		found, err := findVM(ctx, r.client, "name", state.Name.ValueString())
+		found, err := findVM(ctx, r.client, state.Name.ValueString())
 		switch {
 		case err != nil:
 			resp.Diagnostics.AddError("Cannot read VMs", err.Error())
@@ -383,7 +386,7 @@ func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 		return
 	}
 	if !plan.Name.IsUnknown() && !plan.Name.Equal(state.Name) {
-		taken, err := findVM(ctx, r.client, "name", plan.Name.ValueString())
+		taken, err := findVM(ctx, r.client, plan.Name.ValueString())
 		if err != nil {
 			resp.Diagnostics.AddError("Cannot read VMs", err.Error())
 		} else if len(taken) > 0 {
@@ -540,7 +543,7 @@ func (r *vmResource) awaitRebuild(ctx context.Context, id int64, diags *diag.Dia
 	}
 	if err := waitWithin(ctx, r.client, rebuildStartTimeout, status(false)); err != nil {
 		diags.AddWarning("Cannot confirm the reinstall", "The VM never stopped, so the reinstall may still be running.")
-		return nil
+		return nil //nolint:nilerr // not seeing the VM stop is only a warning
 	}
 	if err := waitWithin(ctx, r.client, vmTimeout, status(true)); err != nil {
 		return fmt.Errorf("the VM does not run after the reinstall: %w", err)
@@ -577,11 +580,12 @@ func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 	}
 	var id int64
 	if state.ID.IsNull() {
-		found, err := findVM(ctx, r.client, "name", state.Name.ValueString())
+		found, err := findVM(ctx, r.client, state.Name.ValueString())
 		if err != nil || len(found) != 1 {
 			resp.Diagnostics.AddError("Cannot delete the VM", fmt.Sprintf(
 				"The VM %s was ordered but is not listed exactly once (%d matches, error: %v). "+
-					"Try again when it shows in the panel.", state.Name.ValueString(), len(found), err))
+					"Try again when it shows in the panel. If Euronodes never builds it, use terraform state rm.",
+				state.Name.ValueString(), len(found), err))
 			return
 		}
 		id = found[0].VMID

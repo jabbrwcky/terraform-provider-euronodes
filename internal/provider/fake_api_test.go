@@ -129,6 +129,12 @@ func (f *fakeAPI) count(name string) (n int) {
 	return n
 }
 
+// list reads a JSON array argument.
+func list(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
 // find returns the index of the row with the given column value, or -1.
 func (f *fakeAPI) find(table, col string, v any) int {
 	for i, rec := range f.tables[table] {
@@ -171,7 +177,7 @@ func (f *fakeAPI) projects() {
 func (f *fakeAPI) sshKeys(drop bool) {
 	f.rpc["UploadSSHKeys"] = func(a row) (any, error) {
 		if !drop {
-			key := a["p_ssh_keys"].(string)
+			key, _ := a["p_ssh_keys"].(string)
 			fields := strings.Fields(key)
 			name := ""
 			if len(fields) > 2 {
@@ -189,7 +195,7 @@ func (f *fakeAPI) sshKeys(drop bool) {
 		return nil, nil
 	}
 	f.rpc["DeleteSSHKeys"] = func(a row) (any, error) {
-		for _, id := range a["p_ssh_key_ids"].([]any) {
+		for _, id := range list(a["p_ssh_key_ids"]) {
 			f.remove("MySSHKeys", "id", id)
 		}
 		return nil, nil
@@ -229,7 +235,7 @@ func (f *fakeAPI) recipes() {
 		return nil, nil
 	}
 	f.rpc["VmCiRecipesDelete"] = func(a row) (any, error) {
-		for _, id := range a["p_ids"].([]any) {
+		for _, id := range list(a["p_ids"]) {
 			f.remove("VmCiRecipeList", "id", id)
 		}
 		return nil, nil
@@ -296,11 +302,12 @@ func (f *fakeAPI) vms() {
 			v := f.pending[len(f.pending)-1]
 			delete(v, "provisioned_id")
 			delete(v, "project")
+			v["model"], v["region"] = "", ""
 		}
 		return row{"root_password": fmt.Sprintf("pw-%d", f.seq)}, nil
 	}
 	f.rpc["VmDelete"] = func(a row) (any, error) {
-		for _, id := range a["p_vmids"].([]any) {
+		for _, id := range list(a["p_vmids"]) {
 			v, err := vm(id)
 			if err != nil {
 				return nil, err
@@ -321,7 +328,7 @@ func (f *fakeAPI) vms() {
 		return "ok", nil
 	}
 	f.rpc["VmProtectionsSet"] = func(a row) (any, error) {
-		for _, id := range a["p_vmids"].([]any) {
+		for _, id := range list(a["p_vmids"]) {
 			v, err := vm(id)
 			if err != nil {
 				return nil, err
@@ -331,7 +338,7 @@ func (f *fakeAPI) vms() {
 		return "ok", nil
 	}
 	f.rpc["VmVlanVmsAdd"] = func(a row) (any, error) {
-		for _, id := range a["p_vmids"].([]any) {
+		for _, id := range list(a["p_vmids"]) {
 			v, err := vm(id)
 			if err != nil {
 				return nil, err
@@ -374,7 +381,7 @@ func (f *fakeAPI) vmUpdates(newID bool) {
 		return row{"root_password": fmt.Sprintf("pw-%d", f.seq)}, nil
 	}
 	f.rpc["MyProjectSet"] = func(a row) (any, error) {
-		for _, id := range a["p_vmids"].([]any) {
+		for _, id := range list(a["p_vmids"]) {
 			v, err := vm(id)
 			if err != nil {
 				return nil, err

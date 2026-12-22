@@ -165,13 +165,12 @@ func TestVMSameNameNotListed(t *testing.T) {
 	shortVMTimeout(t)
 	vmTest(t, f,
 		resource.TestStep{
-			Config:      f.providerConfig() + vmBlock("a", "web-1", debian) + vmBlock("b", "web-1", debian),
+			// b waits for a, so that a always wins.
+			Config:      f.providerConfig() + vmBlock("a", "web-1", debian) + vmBlock("b", "web-1", debian+"  depends_on = [euronodes_vm.a]\n"),
 			ExpectError: regexp.MustCompile(`already ordered`),
 		},
 		resource.TestStep{
-			// Either block can win, so count the orders before the second step.
 			PreConfig: func() {
-				f.assertCount(t, "VmCreate", 1)
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				f.hideNewVMs, f.delay = false, 0
@@ -179,6 +178,7 @@ func TestVMSameNameNotListed(t *testing.T) {
 			Config: f.providerConfig() + vmBlock("a", "web-1", debian),
 		},
 	)
+	f.assertCount(t, "VmCreate", 1)
 }
 
 // Input errors must show at plan time, before a replacement deletes the old VM.
@@ -229,8 +229,14 @@ func TestVMListedIncomplete(t *testing.T) {
 	vmTest(t, f,
 		resource.TestStep{Config: config, ExpectNonEmptyPlan: true},
 		resource.TestStep{
-			PreConfig: func() { f.set("provisioned_id", "u-101"); f.set("project", "p-1") },
-			Config:    config, PlanOnly: true,
+			PreConfig: func() {
+				f.assertCount(t, "VmDelete", 0)
+				f.set("provisioned_id", "u-101")
+				f.set("project", "p-1")
+				f.set("model", "K2R4")
+				f.set("region", "CZ")
+			},
+			Config: config, PlanOnly: true,
 		},
 	)
 	f.assertCount(t, "VmCreate", 1)
