@@ -31,6 +31,13 @@ type fakeAPI struct {
 	rpc    map[string]func(args row) (any, error)
 	calls  []string
 	seq    int64
+
+	// New VMs stay in pending for two reads of MyVMs, or while hideNewVMs is set.
+	pending    []row
+	delay      int
+	hideNewVMs bool
+	busy       int // VmCreate calls that answer "in progress"
+	createArgs row
 }
 
 func newFake(t *testing.T) *fakeAPI {
@@ -73,6 +80,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(out)
 		}
 		return
+	}
+	if r.URL.Path == "/MyVMs" && len(f.pending) > 0 && !f.hideNewVMs {
+		if f.delay--; f.delay < 0 {
+			f.tables["MyVMs"] = append(f.tables["MyVMs"], f.pending...)
+			f.pending = nil
+		}
 	}
 	out := []row{}
 next:
@@ -224,4 +237,80 @@ func (f *fakeAPI) vlans() {
 		f.remove("VmVlans", "tag", a["p_tag"])
 		return true, nil
 	}
+}
+
+func (f *fakeAPI) vms() {
+	f.tables["NewOrderGetSystems"] = []row{
+		{"vmid": 103, "tpl_name": "Debian 13", "os_type": "debian"},
+		{"vmid": 101, "tpl_name": "Ubuntu 24.04", "os_type": "ubuntu"},
+		{"vmid": 139, "tpl_name": "Docker (Debian)", "os_type": "Stacks"},
+	}
+	// vm returns a listed VM, or an error for an unknown id.
+	vm := func(id any) (row, error) {
+		if i := f.find("MyVMs", "vmid", id); i >= 0 {
+			return f.tables["MyVMs"][i], nil
+		}
+		return nil, errors.New("One or more VMs not found")
+	}
+	f.rpc["VmCreate"] = func(a row) (any, error) {
+		if f.busy > 0 {
+			f.busy--
+			return nil, errors.New("VM creation already in progress")
+		}
+		f.createArgs = a
+		f.seq++
+		project := a["p_project"]
+		if project == nil {
+			project = "p-default"
+		}
+		f.pending = append(f.pending, row{
+			"vmid": f.seq, "provisioned_id": fmt.Sprintf("u-%d", f.seq), "name": a["p_name"], "model": a["p_model"],
+			"region": a["p_location"], "project": project, "ip": "203.0.113.10", "ip6": "2001:db8::10",
+			"mac": "aa:bb", "is_locked": false, "vlan": nil, "power_status": "running",
+		})
+		f.delay = 2
+		return row{"root_password": fmt.Sprintf("pw-%d", f.seq)}, nil
+	}
+	f.rpc["VmDelete"] = func(a row) (any, error) {
+		for _, id := range a["p_vmids"].([]any) {
+			v, err := vm(id)
+			if err != nil {
+				return nil, err
+			}
+			if v["is_locked"] == true {
+				return nil, fmt.Errorf("VM %v is protected", id)
+			}
+			f.remove("MyVMs", "vmid", id)
+		}
+		return "ok", nil
+	}
+	f.rpc["VmProtectionsSet"] = func(a row) (any, error) {
+		for _, id := range a["p_vmids"].([]any) {
+			v, err := vm(id)
+			if err != nil {
+				return nil, err
+			}
+			v["is_locked"] = a["p_state"] == float64(1)
+		}
+		return "ok", nil
+	}
+	f.rpc["VmVlanVmsAdd"] = func(a row) (any, error) {
+		for _, id := range a["p_vmids"].([]any) {
+			v, err := vm(id)
+			if err != nil {
+				return nil, err
+			}
+			if v["vlan"] == nil { // a VM on a VLAN is skipped
+				v["vlan"] = row{"tag": a["p_tag"]}
+			}
+		}
+		return true, nil
+	}
+}
+
+// set changes a column of the first VM.
+func (f *fakeAPI) set(col string, v any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tables["MyVMs"][0][col] = v
 }

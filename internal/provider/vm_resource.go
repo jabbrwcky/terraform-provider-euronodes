@@ -1,0 +1,386 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"time"
+	"unicode/utf8"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// vmTimeout bounds the order of one VM. It is a variable so that tests can shorten it.
+var vmTimeout = 15 * time.Minute
+
+var (
+	_ resource.ResourceWithImportState    = &vmResource{}
+	_ resource.ResourceWithValidateConfig = &vmResource{}
+)
+
+type vmResource struct{ withClient }
+
+type vmModel struct {
+	ID                 types.Int64  `tfsdk:"id"`
+	ProvisionedID      types.String `tfsdk:"provisioned_id"`
+	Name               types.String `tfsdk:"name"`
+	Plan               types.String `tfsdk:"plan"`
+	Location           types.String `tfsdk:"location"`
+	Template           types.String `tfsdk:"template"`
+	ProjectID          types.String `tfsdk:"project_id"`
+	DedicatedIPv4      types.Bool   `tfsdk:"dedicated_ipv4"`
+	AttachKeys         types.Bool   `tfsdk:"attach_keys"`
+	PermitRootPassword types.Bool   `tfsdk:"permit_root_password"`
+	CloudinitRecipeID  types.Int64  `tfsdk:"cloudinit_recipe_id"`
+	UserData           types.String `tfsdk:"user_data"`
+	VLANTag            types.Int64  `tfsdk:"vlan_tag"`
+	Protected          types.Bool   `tfsdk:"protected"`
+	IPv4               types.String `tfsdk:"ipv4"`
+	IPv6               types.String `tfsdk:"ipv6"`
+	MAC                types.String `tfsdk:"mac"`
+	RootPassword       types.String `tfsdk:"root_password"`
+}
+
+func stringOrNull(s string) types.String {
+	if s == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(s)
+}
+
+// fill copies what the API reports into the model.
+func (m *vmModel) fill(v vm) {
+	m.ID = types.Int64Value(v.VMID)
+	m.ProvisionedID = types.StringValue(v.ProvisionedID)
+	m.Name = types.StringValue(v.Name)
+	m.Plan = types.StringValue(v.Model)
+	m.Location = types.StringValue(v.Region)
+	m.ProjectID = stringOrNull(v.Project)
+	m.IPv4 = stringOrNull(v.IP)
+	m.IPv6 = stringOrNull(v.IP6)
+	m.MAC = stringOrNull(v.MAC)
+	m.Protected = types.BoolValue(v.IsLocked)
+	m.VLANTag = types.Int64Null()
+	if v.VLAN != nil {
+		m.VLANTag = types.Int64Value(v.VLAN.Tag)
+	}
+}
+
+func newVMResource() resource.Resource { return &vmResource{} }
+
+func (r *vmResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_vm"
+}
+
+// unlessImported reports whether a change of a value that the API cannot read back replaces the VM.
+// An imported VM has no template in state yet.
+func unlessImported(ctx context.Context, state tfsdk.State, diags *diag.Diagnostics) bool {
+	var template types.String
+	diags.Append(state.GetAttribute(ctx, path.Root("template"), &template)...)
+	return !template.IsNull()
+}
+
+const replaceText = "Replaces the VM."
+
+func createOnlyBool(desc string, def bool) schema.BoolAttribute {
+	return schema.BoolAttribute{
+		Optional: true, Computed: true, Default: booldefault.StaticBool(def), MarkdownDescription: desc,
+		PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(
+			func(ctx context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
+				resp.RequiresReplace = unlessImported(ctx, req.State, &resp.Diagnostics)
+			}, replaceText, replaceText)},
+	}
+}
+
+func replacedString(desc string) schema.StringAttribute {
+	return schema.StringAttribute{Required: true, MarkdownDescription: desc,
+		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}}
+}
+
+func keptString(desc string) schema.StringAttribute {
+	return schema.StringAttribute{Computed: true, MarkdownDescription: desc,
+		PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}}
+}
+
+func (r *vmResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	password := keptString("Root password from the creation or the last reinstall. Stored in the Terraform state.")
+	password.Sensitive = true
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "A virtual machine. Replacing it deletes its disk and snapshots. " +
+			"A new `template` reinstalls or replaces it, and the disk data is lost too. " +
+			"The state holds the root password. Removing `vlan_tag` detaches the VM from its VLAN.",
+		Attributes: map[string]schema.Attribute{
+			"id":             idAttribute("VM id (`vmid`)."),
+			"provisioned_id": keptString("Unique id of this VM instance."),
+			"name":           replacedString("VM name, at least 4 characters. A change replaces the VM."),
+			"plan":           replacedString("Plan code, such as `K2R4`. A change replaces the VM."),
+			"location":       replacedString("Location code, such as `PT`, `CZ` or `DE`. A change replaces the VM."),
+			"template": schema.StringAttribute{Required: true,
+				MarkdownDescription: "Template name, such as `Debian 13`. A change erases the disk."},
+			"project_id": schema.StringAttribute{Optional: true, Computed: true,
+				MarkdownDescription: "Project of the VM. Defaults to the default project.",
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"dedicated_ipv4":       createOnlyBool("Give the VM a public IPv4 address. A change replaces the VM.", true),
+			"attach_keys":          createOnlyBool("Install the SSH keys of the project. Add `depends_on` for the keys. A change replaces the VM.", false),
+			"permit_root_password": createOnlyBool("Allow root to log in over SSH with the password. A change replaces the VM.", true),
+			"cloudinit_recipe_id": schema.Int64Attribute{Optional: true,
+				MarkdownDescription: "Saved recipe to run on first boot. A change replaces the VM.",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
+					func(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = unlessImported(ctx, req.State, &resp.Diagnostics)
+					}, replaceText, replaceText)}},
+			"user_data": schema.StringAttribute{Optional: true, Sensitive: true,
+				MarkdownDescription: "Cloud-init user-data to run on first boot. A change replaces the VM.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(
+					func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = unlessImported(ctx, req.State, &resp.Diagnostics)
+					}, replaceText, replaceText)}},
+			"vlan_tag": schema.Int64Attribute{Optional: true, MarkdownDescription: "VLAN of the VM. Without it, the VM is on no VLAN."},
+			"protected": schema.BoolAttribute{Optional: true, Computed: true,
+				MarkdownDescription: "A protected VM cannot be deleted or reinstalled. When unset, Terraform leaves the protection as it is.",
+				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}},
+			"ipv4":          keptString("Public IPv4 address."),
+			"ipv6":          keptString("IPv6 address."),
+			"mac":           keptString("MAC address of the public interface."),
+			"root_password": password,
+		},
+	}
+}
+
+func (r *vmResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m vmModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !m.Name.IsUnknown() && !m.Name.IsNull() && utf8.RuneCountInString(m.Name.ValueString()) < 4 {
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid name", "A VM name has at least 4 characters.")
+	}
+	if !m.UserData.IsNull() && !m.CloudinitRecipeID.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("user_data"), "Conflicting cloud-init input",
+			"Set user_data or cloudinit_recipe_id, not both. The API ignores user_data when a recipe is set.")
+	}
+}
+
+// nullUnknowns makes a plan storable as state.
+func (m *vmModel) nullUnknowns() {
+	if m.ID.IsUnknown() {
+		m.ID = types.Int64Null()
+	}
+	if m.Protected.IsUnknown() {
+		m.Protected = types.BoolNull()
+	}
+	for _, s := range []*types.String{&m.ProvisionedID, &m.ProjectID, &m.IPv4, &m.IPv6, &m.MAC, &m.RootPassword} {
+		if s.IsUnknown() {
+			*s = types.StringNull()
+		}
+	}
+}
+
+func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan vmModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	v, ok := r.order(ctx, &plan, resp)
+	if !ok {
+		return
+	}
+	wantVLAN, wantProtected := plan.VLANTag, plan.Protected.ValueBool()
+	plan.fill(v)
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+
+	if !wantVLAN.IsNull() {
+		if err := attachVLAN(ctx, r.client, v.VMID, wantVLAN.ValueInt64()); err != nil {
+			resp.Diagnostics.AddError("Cannot attach the VM to the VLAN", err.Error())
+			return
+		}
+		plan.VLANTag = wantVLAN
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	}
+	if wantProtected {
+		if err := setProtected(ctx, r.client, v.VMID, true); err != nil {
+			resp.Diagnostics.AddError("Cannot protect the VM", err.Error())
+			return
+		}
+		plan.Protected = types.BoolValue(true)
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	}
+}
+
+// order buys the VM and waits until it is listed. It holds the lock for the whole time,
+// because the account allows one order at a time.
+func (r *vmResource) order(ctx context.Context, plan *vmModel, resp *resource.CreateResponse) (vm, bool) {
+	r.client.CreateMu.Lock()
+	defer r.client.CreateMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, vmTimeout)
+	defer cancel()
+
+	name := plan.Name.ValueString()
+	existing, err := findVM(ctx, r.client, "name", name)
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot read VMs", err.Error())
+		return vm{}, false
+	}
+	if len(existing) > 0 {
+		resp.Diagnostics.AddError("VM already exists", fmt.Sprintf(
+			"A VM named %s already exists. To manage it, import it with id %d.", name, existing[0].VMID))
+		return vm{}, false
+	}
+	tpl, err := findTemplate(ctx, r.client, plan.Template.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("template"), "Cannot use the template", err.Error())
+		return vm{}, false
+	}
+	var project *string
+	if !plan.ProjectID.IsUnknown() {
+		project = plan.ProjectID.ValueStringPointer()
+	}
+	password, err := orderVM(ctx, r.client, map[string]any{
+		"p_model":                plan.Plan.ValueString(),
+		"p_tpl":                  tpl.ID,
+		"p_location":             plan.Location.ValueString(),
+		"p_name":                 name,
+		"p_project":              project,
+		"p_dedicated_ip":         plan.DedicatedIPv4.ValueBool(),
+		"p_attach_keys":          plan.AttachKeys.ValueBool(),
+		"p_permit_root_password": plan.PermitRootPassword.ValueBool(),
+		"p_cloudinit_id":         plan.CloudinitRecipeID.ValueInt64Pointer(),
+		"p_cloudinit":            plan.UserData.ValueStringPointer(),
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot create VM", err.Error())
+		return vm{}, false
+	}
+
+	// The password is shown once, so save it before anything else can fail.
+	saved := *plan
+	saved.RootPassword = types.StringValue(password)
+	saved.nullUnknowns()
+	resp.Diagnostics.Append(resp.State.Set(ctx, saved)...)
+	plan.RootPassword = saved.RootPassword
+
+	var found []vm
+	err = r.client.Poll(ctx, func(ctx context.Context) (bool, error) {
+		found, err = findVM(ctx, r.client, "name", name)
+		return len(found) > 0, err
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("The VM was ordered but is not listed yet", fmt.Sprintf(
+			"Euronodes bills the VM %s. Its root password is in the state. When the VM shows in the panel, "+
+				"run terraform untaint for this resource, so that Terraform keeps it. Cause: %s", name, err))
+		return vm{}, false
+	}
+	return found[0], true
+}
+
+// current returns the VM of the state. gone is true when it no longer exists.
+func (r *vmResource) current(ctx context.Context, state vmModel, diags *diag.Diagnostics) (v *vm, gone bool) {
+	found, err := vmByID(ctx, r.client, state.ID.ValueInt64())
+	switch {
+	case err != nil:
+		diags.AddError("Cannot read VM", err.Error())
+	case found == nil:
+		return nil, true
+	case state.ProvisionedID.IsNull() || found.ProvisionedID == state.ProvisionedID.ValueString():
+		return found, false
+	case found.Name != state.Name.ValueString():
+		// Euronodes gave the id to another VM.
+		return nil, true
+	default:
+		diags.AddError("VM was recreated outside Terraform", fmt.Sprintf(
+			"VM %d has the same name but another provisioned_id. Terraform does not touch it. "+
+				"Run terraform state rm for this resource, then import the VM.", found.VMID))
+	}
+	return nil, false
+}
+
+func (r *vmResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state vmModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// The order did not finish: look for the VM by name.
+	if state.ID.IsNull() && !state.Name.IsNull() {
+		found, err := findVM(ctx, r.client, "name", state.Name.ValueString())
+		switch {
+		case err != nil:
+			resp.Diagnostics.AddError("Cannot read VMs", err.Error())
+		case len(found) != 1:
+			resp.Diagnostics.AddWarning("VM is not listed", fmt.Sprintf(
+				"%d VMs are named %s. The state keeps the order.", len(found), state.Name.ValueString()))
+		default:
+			state.fill(found[0])
+			resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+		}
+		return
+	}
+	v, gone := r.current(ctx, state, &resp.Diagnostics)
+	switch {
+	case gone:
+		resp.State.RemoveResource(ctx)
+	case v != nil:
+		state.fill(*v)
+		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+	}
+}
+
+func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan vmModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state vmModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var id int64
+	if state.ID.IsNull() {
+		found, err := findVM(ctx, r.client, "name", state.Name.ValueString())
+		if err != nil || len(found) != 1 {
+			resp.Diagnostics.AddError("Cannot delete the VM", fmt.Sprintf(
+				"The VM %s was ordered but is not listed exactly once (%d matches, error: %v). "+
+					"Try again when it shows in the panel.", state.Name.ValueString(), len(found), err))
+			return
+		}
+		id = found[0].VMID
+	} else {
+		v, gone := r.current(ctx, state, &resp.Diagnostics)
+		if gone || v == nil {
+			return
+		}
+		id = v.VMID
+	}
+	if err := r.client.RPC(ctx, "VmDelete", map[string]any{"p_vmids": []int64{id}}, nil); err != nil {
+		resp.Diagnostics.AddError("Cannot delete VM", err.Error())
+		return
+	}
+	err := waitFor(ctx, r.client, func(ctx context.Context) (bool, error) {
+		v, err := vmByID(ctx, r.client, id)
+		return v == nil, err
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("The VM is still listed after its deletion", err.Error())
+	}
+}
+
+func (r *vmResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	importInt64(ctx, req, resp)
+}
