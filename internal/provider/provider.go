@@ -90,7 +90,10 @@ func (p *euronodesProvider) Configure(ctx context.Context, req provider.Configur
 }
 
 func (p *euronodesProvider) Resources(context.Context) []func() resource.Resource {
-	return nil
+	return []func() resource.Resource{
+		newProjectResource,
+		newSSHKeyResource,
+	}
 }
 
 func (p *euronodesProvider) DataSources(context.Context) []func() datasource.DataSource {
