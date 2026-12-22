@@ -1,64 +1,70 @@
-# Terraform Provider Scaffolding (Terraform Plugin Framework)
+# Terraform provider for Euronodes
 
-_This template repository is built on the [Terraform Plugin Framework](https://github.com/hashicorp/terraform-plugin-framework). The template repository built on the [Terraform Plugin SDK](https://github.com/hashicorp/terraform-plugin-sdk) can be found at [terraform-provider-scaffolding](https://github.com/hashicorp/terraform-provider-scaffolding). See [Which SDK Should I Use?](https://developer.hashicorp.com/terraform/plugin/framework-benefits) in the Terraform documentation for additional information._
+This provider manages [Euronodes](https://kb.euronodes.com/api/) VMs, projects, SSH keys, cloud-init recipes and VLANs.
 
-This repository is a *template* for a [Terraform](https://www.terraform.io) provider. It is intended as a starting point for creating Terraform providers, containing:
-
-- A resource and a data source (`internal/provider/`),
-- Examples (`examples/`) and generated documentation (`docs/`),
-- Miscellaneous meta files.
-
-These files contain boilerplate code that you will need to edit to create your own Terraform provider. Tutorials for creating Terraform providers can be found on the [HashiCorp Developer](https://developer.hashicorp.com/terraform/tutorials/providers-plugin-framework) platform. _Terraform Plugin Framework specific guides are titled accordingly._
-
-Please see the [GitHub template repository documentation](https://help.github.com/en/github/creating-cloning-and-archiving-repositories/creating-a-repository-from-a-template) for how to create a new repository from this template on GitHub.
-
-Once you've written your provider, you'll want to [publish it on the Terraform Registry](https://developer.hashicorp.com/terraform/registry/providers/publishing) so that others can use it.
+The Euronodes API is in beta. Its endpoints can change. The tests run against a fake API that follows the documentation, not against the real service.
 
 ## Requirements
 
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.24
+- Terraform 1.0 or later
+- Go, in the version that `go.mod` names
 
-## Building the Provider
+## Install a local build
 
-1. Clone the repository
-1. Enter the repository directory
-1. Build the provider using the Go `install` command:
+The provider is not in the Terraform Registry.
 
-```shell
-go install
+1. Run `go install`.
+2. Add this block to `~/.terraformrc`. Use the output of `go env GOPATH` in the path.
+
+   ```hcl
+   provider_installation {
+     dev_overrides {
+       "jabbrwcky/euronodes" = "/Users/you/go/bin"
+     }
+     direct {}
+   }
+   ```
+
+## Use the provider
+
+Set the environment variable `EURONODES_API_KEY` to your [API key](https://kb.euronodes.com/api/api-keys/my-api-key-create/).
+
+```hcl
+terraform {
+  required_providers {
+    euronodes = {
+      source = "jabbrwcky/euronodes"
+    }
+  }
+}
+
+resource "euronodes_vm" "web" {
+  name     = "web-1"
+  plan     = "K2R4"
+  location = "CZ"
+  template = "Debian 13"
+}
 ```
 
-## Adding Dependencies
+The [docs](docs/index.md) folder describes each resource and data source.
 
-This provider uses [Go modules](https://github.com/golang/go/wiki/Modules).
-Please see the Go documentation for the most up to date information about using Go modules.
+## Behavior to know
 
-To add a new dependency `github.com/author/dependency` to your Terraform provider:
+- A new `name`, `plan` or `location` replaces the VM. The disk data is lost.
+- A new `template` reinstalls the VM, and the disk data is lost. With cloud-init input, or with an `Apps` or `Stacks` template, it replaces the VM.
+- The state holds the root password. Protect your state file.
+- VM names must be different from each other, so `create_before_destroy` does not work for VMs.
+- If a new VM does not show in time, run `terraform untaint` when it shows in the panel.
 
-```shell
-go get github.com/author/dependency
-go mod tidy
-```
+## Development
 
-Then commit the changes to `go.mod` and `go.sum`.
+- `make test` runs all tests. They create nothing at Euronodes.
+- `make generate` writes the documentation.
 
-## Using the Provider
+## Live checklist
 
-Fill this in for each provider
+These points need a real API key, and they cost money. They are not tested yet.
 
-## Developing the Provider
-
-If you wish to work on the provider, you'll first need [Go](http://www.golang.org) installed on your machine (see [Requirements](#requirements) above).
-
-To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
-
-To generate or update documentation, run `make generate`.
-
-In order to run the full suite of Acceptance tests, run `make testacc`.
-
-*Note:* Acceptance tests create real resources, and often cost money to run.
-
-```shell
-make testacc
-```
+1. A failed RPC call returns the same error body shape as a failed read.
+2. Note whether `VmRebuild` changes `provisioned_id`, and whether it keeps `permit_root_password = false`.
+3. A new VM in `MyVMs` accepts VLAN and protection changes immediately.

@@ -1,0 +1,1 @@
+terraform import euronodes_cloudinit_recipe.nginx 7
